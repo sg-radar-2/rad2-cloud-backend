@@ -100,7 +100,7 @@ def receive_event(
                 event.kind,
                 event.person,
                 event.t,
-                event.started_at,
+                event.started_at or event.t,
                 event.ended_at,
                 event.situation,
                 event.prob,
@@ -112,7 +112,12 @@ def receive_event(
 
         cloud_event_id = row[0]
 
-        # camera Event만 FCM 발송 대상으로 처리
+        # DB transaction has committed. Broadcast the committed Cloud event
+    # through the existing LIVE WebSocket BEFORE the slower optional FCM job.
+    from live_api import publish_stored_event
+    background_tasks.add_task(publish_stored_event, int(cloud_event_id), event.device_id)
+
+    # camera Event만 FCM 발송 대상으로 처리
     if event.kind == "camera":
         background_tasks.add_task(
             dispatch_camera_push,

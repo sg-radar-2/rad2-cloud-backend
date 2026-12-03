@@ -9,6 +9,7 @@ Frame data stays in process memory; never stored in PostgreSQL.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import hashlib
 import json
 import logging
@@ -34,6 +35,7 @@ MAX_PEOPLE = 50
 FRAME_STALE_SECONDS = 2.5
 STATUS_STALE_SECONDS = 15.0
 HEARTBEAT_SECONDS = 1.0
+MAX_PENDING_EVENTS_PER_VIEWER = 128
 
 
 class PersonFrame(BaseModel):
@@ -67,6 +69,15 @@ STATUS_KEYS = {
 }
 
 
+@dataclass(eq=False)
+class LiveSubscriber:
+    """Frames coalesce; events stay queued independently of fast 5 FPS frames."""
+
+    frame: dict[str, Any] | None = None
+    events: deque[dict[str, Any]] = field(default_factory=deque)
+    wake: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 @dataclass
 class DeviceRuntime:
     connected: bool = False
@@ -75,7 +86,7 @@ class DeviceRuntime:
     frame_at: float = 0.0
     status: dict[str, Any] | None = None
     status_at: float = 0.0
-    subscribers: set[asyncio.Queue[dict[str, Any]]] = field(default_factory=set)
+    subscribers: set[LiveSubscriber] = field(default_factory=set)
 
 
 class LiveHub:
@@ -91,17 +102,25 @@ class LiveHub:
     def _state(self, device_id: str) -> DeviceRuntime:
         return self._devices.setdefault(device_id, DeviceRuntime())
 
-    def _offer(self, queue: asyncio.Queue, message: dict[str, Any]) -> None:
-        if queue.full():
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-        queue.put_nowait(message)
+    def _offer(self, subscriber: LiveSubscriber, message: dict[str, Any]) -> None:
+        if message.get("type") == "event":
+            if len(subscriber.events) >= MAX_PENDING_EVENTS_PER_VIEWER:
+                # Delivery is best-effort; reconnecting clients must sync REST.
+                subscriber.events.popleft()
+                log.warning("LIVE event buffer overflow: old event evicted")
+            subscriber.events.append(message)
+        else:
+            # The latest frame replaces the previous unsent frame only.
+            subscriber.frame = message
+        subscriber.wake.set()
 
     def _broadcast(self, state: DeviceRuntime, message: dict[str, Any]) -> None:
-        for q in tuple(state.subscribers):
-            self._offer(q, message)
+        for subscriber in tuple(state.subscribers):
+            self._offer(subscriber, message)
+
+    def publish_event(self, device_id: str, event: dict[str, Any]) -> None:
+        """Push a committed Cloud event to paired clients of one device."""
+        self._broadcast(self._state(device_id), {"type": "event", "event": event})
 
     @staticmethod
     def _empty_frame(radar: str) -> dict[str, Any]:
@@ -186,15 +205,15 @@ class LiveHub:
         overlay["status_source"] = "pi" if recent_status else "unavailable"
         return overlay
 
-    def subscribe(self, device_id: str) -> asyncio.Queue[dict[str, Any]]:
+    def subscribe(self, device_id: str) -> LiveSubscriber:
         st = self._state(device_id)
-        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=1)
-        st.subscribers.add(q)
-        self._offer(q, self.frame_snapshot(device_id))
-        return q
+        subscriber = LiveSubscriber()
+        st.subscribers.add(subscriber)
+        self._offer(subscriber, self.frame_snapshot(device_id))
+        return subscriber
 
-    def unsubscribe(self, device_id: str, q: asyncio.Queue) -> None:
-        self._state(device_id).subscribers.discard(q)
+    def unsubscribe(self, device_id: str, subscriber: LiveSubscriber) -> None:
+        self._state(device_id).subscribers.discard(subscriber)
 
 
 hub = LiveHub()
@@ -224,6 +243,41 @@ def _device_for_app_token(token: str) -> str | None:
             (token_hash,),
         ).fetchone()
     return str(row[0]) if row else None
+
+
+def _read_committed_event(event_id: int, device_id: str) -> dict[str, Any] | None:
+    """Use exactly the same detail projection as GET /api/events/{id}."""
+    from app_api import EVENT_COLUMNS, _event_view
+    from psycopg.rows import dict_row
+
+    with get_connection() as conn:
+        with conn.cursor(row_factory=dict_row) as cur:
+            cur.execute(
+                f"SELECT {EVENT_COLUMNS} FROM events WHERE id = %s AND device_id = %s",
+                (event_id, device_id),
+            )
+            row = cur.fetchone()
+    if row is None:
+        return None
+    event = _event_view(row, detailed=True)
+    # Legacy/test rows may have started_at=NULL. Flutter requires a string.
+    if event.get("started_at") is None:
+        event["started_at"] = event["t"]
+    return event
+
+
+async def publish_stored_event(event_id: int, device_id: str) -> None:
+    """Run after the INSERT/UPSERT transaction commits (FastAPI BackgroundTask).
+
+    PostgreSQL remains the source of truth. WebSocket delivery is best-effort;
+    the phone should re-fetch missed events using REST after reconnection.
+    """
+    try:
+        event = await asyncio.to_thread(_read_committed_event, event_id, device_id)
+        if event is not None:
+            hub.publish_event(device_id, event)
+    except Exception:
+        log.exception("LIVE Event publish failed for Cloud event id=%s", event_id)
 
 
 @router.websocket("/ws/device/live")
@@ -282,23 +336,53 @@ async def ws_device_live(websocket: WebSocket) -> None:
         log.info("LIVE device disconnected: %s", device_id)
 
 
-async def _sender(websocket: WebSocket, device_id: str, queue: asyncio.Queue) -> None:
-    """Never let a slow phone block Pi reception or other subscribers."""
+async def _sender(websocket: WebSocket, device_id: str, subscriber: LiveSubscriber) -> None:
+    """Prioritize Event delivery without letting 5 FPS Frames overwrite Events.
+
+    A bounded per-viewer event deque avoids unbounded memory use. Frames always
+    coalesce to the newest reading. An idle connection still gets a heartbeat
+    frame every second even when no Pi is connected.
+    """
+    last_frame_sent = 0.0
     while True:
-        try:
-            frame = await asyncio.wait_for(queue.get(), timeout=HEARTBEAT_SECONDS)
-            # If a queued frame is now old, clear people rather than replay it.
-            if frame.get("people") and hub.frame_snapshot(device_id).get("radar") == "stale":
-                frame = hub.frame_snapshot(device_id)
-        except asyncio.TimeoutError:
-            frame = hub.frame_snapshot(device_id)
-        await asyncio.wait_for(websocket.send_json(frame), timeout=2.0)
+        if not subscriber.events and subscriber.frame is None:
+            try:
+                await asyncio.wait_for(subscriber.wake.wait(), timeout=HEARTBEAT_SECONDS)
+            except asyncio.TimeoutError:
+                pass
+        subscriber.wake.clear()
+        now = time.monotonic()
+        if subscriber.events and (subscriber.frame is None or now - last_frame_sent < 0.85):
+            message = subscriber.events.popleft()
+        elif subscriber.frame is not None:
+            message = subscriber.frame
+            subscriber.frame = None
+        elif subscriber.events:
+            message = subscriber.events.popleft()
+        else:
+            message = hub.frame_snapshot(device_id)
+
+        if message.get("type") == "frame":
+            # Never replay people from an already-stale Pi session.
+            snapshot = hub.frame_snapshot(device_id)
+            if message.get("people") and snapshot.get("radar") in ("stale", "disconnected"):
+                message = snapshot
+            last_frame_sent = time.monotonic()
+
+        if subscriber.events or subscriber.frame is not None:
+            subscriber.wake.set()
+        await asyncio.wait_for(websocket.send_json(message), timeout=2.0)
 
 
 async def _reader(websocket: WebSocket) -> None:
     # Flutter currently only receives; reading detects disconnects promptly.
-    while True:
-        await websocket.receive_text()
+    # A normal close is not a task failure. In particular, two TestClient
+    # WebSocket sessions can disconnect while their teardown is interleaved.
+    try:
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        return
 
 
 @router.websocket("/ws/live")
@@ -320,16 +404,19 @@ async def ws_flutter_live(websocket: WebSocket) -> None:
     sender = asyncio.create_task(_sender(websocket, device_id, q))
     reader = asyncio.create_task(_reader(websocket))
     try:
-        done, pending = await asyncio.wait({sender, reader}, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
+        done, _pending = await asyncio.wait(
+            {sender, reader}, return_when=asyncio.FIRST_COMPLETED
+        )
         for task in done:
             try:
                 await task
-            except (WebSocketDisconnect, asyncio.CancelledError, OSError, RuntimeError):
-                pass
-            except asyncio.TimeoutError:
+            except (WebSocketDisconnect, OSError, RuntimeError, asyncio.TimeoutError):
                 pass
     finally:
+        # Even if the ASGI task is cancelled while waiting, release the
+        # subscription and cancel BOTH child tasks before leaving.
         hub.unsubscribe(device_id, q)
+        for task in (sender, reader):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(sender, reader, return_exceptions=True)
