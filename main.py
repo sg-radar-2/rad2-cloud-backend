@@ -14,6 +14,7 @@ from app_api import router as app_router, ApiError, api_error_handler
 from photo_api import router as photo_router
 from live_api import router as live_router
 from rows_api import router as rows_router
+from training_export_api import router as training_export_router
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -69,6 +70,7 @@ app.add_exception_handler(ApiError, api_error_handler)
 app.include_router(photo_router)
 app.include_router(live_router)
 app.include_router(rows_router)
+app.include_router(training_export_router)
 
 @app.get("/health")
 def health():
