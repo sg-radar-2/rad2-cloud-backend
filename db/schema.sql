@@ -240,3 +240,20 @@ CREATE TABLE IF NOT EXISTS public.event_videos (
 CREATE INDEX IF NOT EXISTS idx_events_video_key
 ON public.events (video_key)
 WHERE video_key IS NOT NULL;
+
+-- A-4: Protect shared camera/final video references
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint
+        WHERE conname = 'fk_events_video_key'
+          AND conrelid = 'public.events'::regclass
+    ) THEN
+        ALTER TABLE public.events
+        ADD CONSTRAINT fk_events_video_key
+        FOREIGN KEY (video_key)
+        REFERENCES public.event_videos(video_key);
+    END IF;
+END
+$$;
