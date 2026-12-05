@@ -198,3 +198,45 @@ CREATE TABLE IF NOT EXISTS public.event_rows (
 
     uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- A-1: PostgreSQL video storage (2026-12-06)
+
+-- Event video metadata
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS video BOOLEAN NOT NULL DEFAULT FALSE;
+
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS video_key TEXT;
+
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS video_bytes INTEGER;
+
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS video_duration_s DOUBLE PRECISION;
+
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS video_trigger_s DOUBLE PRECISION;
+
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS video_uploaded_at TIMESTAMPTZ;
+
+
+-- Store each unique MP4 only once
+CREATE TABLE IF NOT EXISTS public.event_videos (
+    video_key TEXT PRIMARY KEY,
+
+    video_data BYTEA NOT NULL,
+
+    sha256 TEXT NOT NULL UNIQUE,
+
+    size_bytes INTEGER NOT NULL
+        CHECK (size_bytes > 0),
+
+    uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+
+-- Find events sharing the same video
+CREATE INDEX IF NOT EXISTS idx_events_video_key
+ON public.events (video_key)
+WHERE video_key IS NOT NULL;
