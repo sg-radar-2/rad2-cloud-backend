@@ -128,12 +128,22 @@ def _event_view(row: dict[str, Any], *, detailed: bool = False) -> dict[str, Any
         event.update(details)
     else:
         event.update({key: details[key] for key in SUMMARY_EXTRA if key in details})
+
+    # Video metadata comes from the Cloud DB, not details JSON.
+    event["video"] = bool(row.get("video", False))
+
+    duration = row.get("video_duration_s")
+    event["video_duration_s"] = (
+        float(duration) if duration is not None else None
+    )
+
     return event
 
 
 EVENT_COLUMNS = """
     id, kind, person, t, started_at, ended_at,
-    situation, prob, abnormal, photo, label, details
+    situation, prob, abnormal, photo, label, details,
+    video, video_duration_s
 """
 
 

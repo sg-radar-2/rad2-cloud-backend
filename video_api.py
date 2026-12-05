@@ -2,17 +2,33 @@
 """RAD-2 MP4 upload API using PostgreSQL storage."""
 
 import hashlib
+import hmac
 import math
+import os
+import re
 
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Depends,
+    Header,
+    Query,
+    Request,
+    Response,
+)
+
+from datetime import datetime, timedelta, timezone
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
     Header,
     Query,
     Request,
 )
 
-from app_api import ApiError
+from app_api import ApiError, require_app_device
 from db.connection import get_connection
 from photo_api import _device_auth
 
@@ -224,3 +240,312 @@ async def upload_event_video(
         "bytes": len(video_bytes),
         "changed": changed,
     }
+
+
+@router.get("/api/events/{event_id}/video")
+def get_event_video_link(
+    event_id: int,
+    device_id: str = Depends(require_app_device),
+) -> dict:
+    """Issue a temporary playback URL for an authorized app."""
+
+    # The signing secret must never be exposed to Flutter.
+    signing_key = os.getenv("RAD2_VIDEO_SIGNING_KEY")
+
+    if not signing_key:
+        raise ApiError(
+            503,
+            "video_signing_not_configured",
+            "Video signing key is not configured.",
+        )
+
+    # Check that the event belongs to the paired device.
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                video,
+                video_key,
+                video_bytes,
+                video_duration_s,
+                video_trigger_s
+            FROM events
+            WHERE id = %s
+              AND device_id = %s
+            """,
+            (event_id, device_id),
+        ).fetchone()
+
+    if row is None:
+        raise ApiError(
+            404,
+            "not_found",
+            "Event not found.",
+        )
+
+    (
+        has_video,
+        video_key,
+        video_bytes,
+        duration_s,
+        trigger_s,
+    ) = row
+
+    if not has_video or not video_key:
+        raise ApiError(
+            404,
+            "no_video",
+            "This event has no video.",
+        )
+
+    # The URL remains valid for two hours.
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=2)
+    expires = int(expires_at.timestamp())
+
+    # Signed message: cloud_event_id.expiration_timestamp
+    message = f"{event_id}.{expires}"
+
+    signature = hmac.new(
+        signing_key.encode("utf-8"),
+        message.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    token = f"{message}.{signature}"
+
+    return {
+        "url": f"/api/videos/{token}.mp4",
+        "expires_at": expires_at.isoformat(),
+        "bytes": video_bytes,
+        "duration_s": duration_s,
+        "trigger_s": trigger_s,
+    }
+
+
+def _parse_video_range(
+    range_header: str | None,
+    size: int,
+) -> tuple[int, int, bool] | None:
+    """Parse one HTTP byte range. None means unsatisfiable."""
+
+    if range_header is None:
+        return 0, size - 1, False
+
+    # Multiple byte ranges are intentionally unsupported.
+    if len(range_header) > 100:
+        return None
+
+    match = re.fullmatch(
+        r"bytes=([0-9]*)-([0-9]*)",
+        range_header.strip(),
+    )
+
+    if match is None:
+        return None
+
+    first, last = match.groups()
+
+    if not first and not last:
+        return None
+
+    if not first:
+        # Suffix range: bytes=-500
+        suffix_length = int(last)
+
+        if suffix_length <= 0:
+            return None
+
+        start = max(0, size - suffix_length)
+        end = size - 1
+
+    else:
+        start = int(first)
+
+        if start >= size:
+            return None
+
+        if last:
+            end = int(last)
+
+            if end < start:
+                return None
+
+            end = min(end, size - 1)
+        else:
+            end = size - 1
+
+    return start, end, True
+
+
+def _verify_video_token(token: str) -> int:
+    """Verify HMAC signature and expiration."""
+
+    signing_key = os.getenv("RAD2_VIDEO_SIGNING_KEY")
+
+    if not signing_key:
+        raise ApiError(
+            503,
+            "video_signing_not_configured",
+            "Video signing key is not configured.",
+        )
+
+    match = re.fullmatch(
+        r"([1-9][0-9]{0,18})\.([1-9][0-9]{0,12})\.([0-9a-f]{64})",
+        token,
+    )
+
+    if match is None:
+        raise ApiError(
+            403, "invalid_video_link", "Invalid video link."
+        )
+
+    event_id_text, expires_text, received_signature = (
+        match.groups()
+    )
+
+    message = f"{event_id_text}.{expires_text}"
+
+    expected_signature = hmac.new(
+        signing_key.encode("utf-8"),
+        message.encode("ascii"),
+        hashlib.sha256,
+    ).hexdigest()
+
+    if not hmac.compare_digest(
+        received_signature,
+        expected_signature,
+    ):
+        raise ApiError(
+            403, "invalid_video_link", "Invalid video signature."
+        )
+
+    if int(expires_text) <= int(
+        datetime.now(timezone.utc).timestamp()
+    ):
+        raise ApiError(
+            403, "expired_video_link", "Video link has expired."
+        )
+
+    return int(event_id_text)
+
+
+@router.head("/api/videos/{token}.mp4")
+@router.get("/api/videos/{token}.mp4")
+def serve_signed_video(
+    token: str,
+    request: Request,
+) -> Response:
+    """Serve MP4 bytes with signed access and HTTP Range support."""
+
+    # A signed URL is the authorization for this endpoint.
+    # Flutter must not send its Bearer token here.
+    event_id = _verify_video_token(token)
+
+    with get_connection() as conn:
+        row = conn.execute(
+            """
+            SELECT
+                e.video,
+                e.video_key,
+                v.size_bytes
+            FROM events e
+            LEFT JOIN event_videos v
+                ON v.video_key = e.video_key
+            WHERE e.id = %s
+            """,
+            (event_id,),
+        ).fetchone()
+
+        if (
+            row is None
+            or not row[0]
+            or not row[1]
+            or row[2] is None
+        ):
+            raise ApiError(
+                404, "no_video", "Video not found."
+            )
+
+        video_key = row[1]
+        total_bytes = int(row[2])
+
+        if total_bytes <= 0:
+            raise ApiError(
+                404, "no_video", "Video is empty."
+            )
+
+        # Range applies to GET. HEAD returns metadata only.
+        range_header = (
+            request.headers.get("range")
+            if request.method == "GET"
+            else None
+        )
+
+        byte_range = _parse_video_range(
+            range_header,
+            total_bytes,
+        )
+
+        common_headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+
+        if byte_range is None:
+            return Response(
+                status_code=416,
+                headers={
+                    **common_headers,
+                    "Content-Range": f"bytes */{total_bytes}",
+                },
+            )
+
+        start, end, partial = byte_range
+        length = end - start + 1
+        status_code = 206 if partial else 200
+
+        headers = {
+            **common_headers,
+            "Content-Length": str(length),
+            "Content-Disposition": 'inline; filename="event.mp4"',
+        }
+
+        if partial:
+            headers["Content-Range"] = (
+                f"bytes {start}-{end}/{total_bytes}"
+            )
+
+        # HEAD should not load the actual MP4 bytes.
+        if request.method == "HEAD":
+            return Response(
+                status_code=200,
+                headers=headers,
+                media_type="video/mp4",
+            )
+
+        # PostgreSQL BYTEA positions start at 1, not 0.
+        result = conn.execute(
+            """
+            SELECT substring(
+                video_data FROM %s FOR %s
+            )
+            FROM event_videos
+            WHERE video_key = %s
+            """,
+            (start + 1, length, video_key),
+        ).fetchone()
+
+        if result is None or result[0] is None:
+            raise ApiError(
+                404, "no_video", "Video not found."
+            )
+
+        video_part = bytes(result[0])
+
+    return Response(
+        content=video_part,
+        status_code=status_code,
+        media_type="video/mp4",
+        headers=headers,
+    )
