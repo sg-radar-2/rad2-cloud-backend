@@ -86,7 +86,22 @@ class FakeConnection:
         if "INSERT INTO devices" in sql:
             return FakeResult()
         if "INSERT INTO events" in sql:
-            device, edge_id, kind, person, t, started, ended, situation, prob, abnormal, photo, details = params
+            (
+            device, 
+            edge_id, 
+            kind, 
+            person, 
+            t, 
+            started, 
+            ended, 
+            situation, 
+            prob, 
+            abnormal, 
+            photo, 
+            details,
+            person_key,
+            model
+            ) = params
             key = (device, edge_id)
             stored = type(self).events.get(key)
             if stored is None:

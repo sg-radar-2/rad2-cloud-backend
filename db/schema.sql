@@ -168,3 +168,33 @@ CREATE TABLE IF NOT EXISTS public.event_photos (
     uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     PRIMARY KEY (event_id, variant)
 );
+
+-- B-1: Training data support (2026-12-06)
+-- Preserve existing events and labels.
+
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS person_key TEXT;
+
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS model TEXT;
+
+ALTER TABLE public.events
+ADD COLUMN IF NOT EXISTS labeled_at TIMESTAMPTZ;
+
+CREATE INDEX IF NOT EXISTS idx_events_person_key
+ON public.events (device_id, person_key);
+
+CREATE TABLE IF NOT EXISTS public.event_rows (
+    event_id BIGINT PRIMARY KEY
+        REFERENCES public.events(id)
+        ON DELETE CASCADE,
+
+    data BYTEA NOT NULL,
+
+    sha256 TEXT NOT NULL,
+
+    size_bytes INTEGER NOT NULL
+        CHECK (size_bytes > 0),
+
+    uploaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

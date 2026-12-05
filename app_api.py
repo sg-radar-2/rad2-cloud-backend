@@ -206,11 +206,22 @@ def update_event_label(
             cur.execute(
                 f"""
                 UPDATE events
-                SET label = %s, updated_at = NOW()
+                SET
+                    label = %s,
+                    labeled_at = CASE
+                        WHEN %s::text IS NULL THEN NULL
+                        ELSE NOW()
+                    END,
+                    updated_at = NOW()
                 WHERE id = %s AND device_id = %s
                 RETURNING {EVENT_COLUMNS}
                 """,
-                (request.situation, event_id, device_id),
+                (
+                    request.situation,
+                    request.situation,
+                    event_id,
+                    device_id,
+                ),
             )
             row = cur.fetchone()
     if row is None:

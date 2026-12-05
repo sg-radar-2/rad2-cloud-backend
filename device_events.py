@@ -28,6 +28,9 @@ class DeviceEvent(BaseModel):
     photo: bool = False
     details: dict[str, Any] = Field(default_factory=dict)
 
+    person_key: str | None = None
+    model: str | None = None
+
 
 @router.post("/api/device/events")
 def receive_event(
@@ -71,12 +74,13 @@ def receive_event(
                 kind, person, t,
                 started_at, ended_at,
                 situation, prob, abnormal,
-                photo, details
+                photo, details,
+                person_key, model
             )
             VALUES (
                 %s, %s, %s, %s, %s,
                 %s, %s, %s, %s, %s,
-                %s, %s
+                %s, %s, %s, %s
             )
             ON CONFLICT (device_id, edge_event_id)
             DO UPDATE SET
@@ -91,6 +95,11 @@ def receive_event(
                 prob = EXCLUDED.prob,
                 abnormal = EXCLUDED.abnormal,
                 details = EXCLUDED.details,
+                person_key = COALESCE(
+                    EXCLUDED.person_key,
+                    events.person_key
+                ),
+                model = EXCLUDED.model,
                 updated_at = NOW()
             RETURNING id
             """,
@@ -107,6 +116,8 @@ def receive_event(
                 event.abnormal,
                 False,  # Cloud 사진 업로드는 아직 미구현
                 Jsonb(event.details),
+                event.person_key,
+                event.model
             ),
         ).fetchone()
 
